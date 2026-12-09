@@ -13,6 +13,7 @@ from app.core.exceptions import (
 )
 from app.core.github_client import RepositoryFilesResult
 from app.main import app
+from app.services.analyzer import AnalyzerService
 
 
 @pytest.fixture
@@ -176,3 +177,76 @@ def test_concurrency_saturation_returns_503(client, valid_headers):
         data = response.json()
         assert data["detail"]["code"] == "AI_BUSY"
         assert response.headers.get("retry-after") == "30"
+
+
+def test_service_paused_returns_503(client, valid_headers, monkeypatch):
+    monkeypatch.setenv("PAUSE_ANALYSES", "true")
+    get_settings.cache_clear()
+
+    response = client.post(
+        "/analyze",
+        headers=valid_headers,
+        json={
+            "repoUrl": "https://github.com/KLGomez/some-repo",
+            "githubToken": "token",
+            "userId": "user-1",
+            "jobId": "job-paused",
+        },
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "SERVICE_PAUSED"
+
+
+def test_unexpected_error_does_not_leak_raw_exception_in_logs(client, valid_headers, caplog):
+    sensitive_exc = RuntimeError("https://ghp_SUPER_SECRET_TOKEN_999@github.com/leak")
+
+    with patch.object(AnalyzerService, "analyze", new_callable=AsyncMock, side_effect=sensitive_exc):
+        response = client.post(
+            "/analyze",
+            headers=valid_headers,
+            json={
+                "repoUrl": "https://github.com/KLGomez/some-repo",
+                "githubToken": "token",
+                "userId": "user-1",
+                "jobId": "job-leak-check",
+            },
+        )
+
+    assert response.status_code == 500
+    assert "ghp_SUPER_SECRET_TOKEN_999" not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "job-leak-check" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_analyzer_timeout_and_always_sanitizes(monkeypatch):
+    monkeypatch.setenv("ANALYSIS_TIMEOUT_SECONDS", "1")
+    get_settings.cache_clear()
+
+    service = AnalyzerService(llm_service=MagicMock())
+
+    async def slow_graph(_state):
+        await asyncio.sleep(2)
+        return {}
+
+    service.graph = MagicMock()
+    service.graph.ainvoke = slow_graph
+
+    with pytest.raises(AiTimeoutException):
+        await service.analyze("https://github.com/owner/repo", "", "job-timeout")
+
+    async def fast_graph(_state):
+        return {
+            "document": "# Doc\n<div/onclick=alert(1)>Safe</div><script>evil()</script>",
+            "sections": ["Doc"],
+            "tokens_used": 10,
+            "files_analyzed": 1,
+            "files_total": 1,
+            "truncated": False,
+        }
+
+    service.graph.ainvoke = fast_graph
+    res = await service.analyze("https://github.com/owner/repo", "", "job-sanitize")
+    assert "onclick=" not in res.markdown
+    assert "<script>" not in res.markdown
+    assert "Safe" in res.markdown

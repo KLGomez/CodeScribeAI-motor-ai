@@ -53,3 +53,44 @@ def test_development_defaults_to_local_secret():
     )
     assert settings.environment == "development"
     assert settings.ai_service_secret == "dev_ai_secret_codescribe_local_only"
+
+
+def test_explicit_empty_secret_not_overridden_by_env_internal_secret(monkeypatch):
+    monkeypatch.setenv("INTERNAL_SECRET", "env_secret_that_must_not_override_kwarg")
+    with pytest.raises(ValueError, match="AI_SERVICE_SECRET / INTERNAL_SECRET es obligatorio"):
+        Settings(
+            environment="production",
+            internal_secret="",
+            ai_service_secret="",
+            gemini_api_key="valid_gemini_api_key_1234567890",
+        )
+
+
+def test_allowed_origins_copied_to_cors_origins():
+    settings = Settings(
+        environment="development",
+        allowed_origins="https://app.example.com, https://admin.example.com",
+    )
+    assert settings.allowed_origins == ["https://app.example.com", "https://admin.example.com"]
+    assert settings.cors_origins == ["https://app.example.com", "https://admin.example.com"]
+
+
+def test_gemini_fallback_models_and_singular_env(monkeypatch):
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "gemini-custom-fallback")
+    settings = Settings(environment="development")
+    assert settings.gemini_fallback_models[0] == "gemini-custom-fallback"
+    assert "gemini-3.6-flash" in settings.gemini_fallback_models
+    assert "gemini-3.5-flash-lite" in settings.gemini_fallback_models
+
+    explicit_settings = Settings(
+        environment="development",
+        gemini_fallback_models="gemini-3.6-flash,gemini-3.8-flash",
+    )
+    assert explicit_settings.gemini_fallback_models == ["gemini-3.6-flash", "gemini-3.8-flash"]
+
+
+def test_new_config_defaults():
+    settings = Settings(environment="development")
+    assert settings.gemini_max_output_tokens == 8192
+    assert settings.analysis_timeout_seconds == 300
+    assert settings.pause_analyses is False

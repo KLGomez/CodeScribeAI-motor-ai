@@ -232,3 +232,17 @@ def test_graph_token_never_leaked_in_state():
     state_repr = str(state)
     assert secret_val not in state_repr
     assert "**********" in state_repr
+
+
+def test_graph_no_memory_saver_in_production(monkeypatch):
+    """Verifica que MemorySaver no se active en entorno production aunque debug_graph=True."""
+    from app.config import get_settings
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("AI_SERVICE_SECRET", "a_very_secure_production_secret_32bytes")
+    monkeypatch.setenv("GEMINI_API_KEY", "valid_gemini_api_key_1234567890")
+    monkeypatch.setenv("DEBUG_GRAPH", "true")
+    get_settings.cache_clear()
+
+    graph = build_analysis_graph(llm_service=LLMService(custom_llm=FakeListChatModel(responses=["ok"])))
+    assert graph.checkpointer is None

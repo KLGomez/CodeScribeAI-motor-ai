@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.config import get_settings
+from app.main import app, create_app
 from app.schemas.request import AnalyzeRequest
 
 
@@ -58,3 +59,29 @@ def test_cors_does_not_permit_arbitrary_origins():
     allow_origin = response.headers.get("access-control-allow-origin")
     assert allow_origin != "*"
     assert allow_origin != "https://attacker.evil.com"
+
+
+def test_production_hides_docs_redoc_and_openapi(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("AI_SERVICE_SECRET", "a_very_secure_production_secret_32bytes")
+    monkeypatch.setenv("GEMINI_API_KEY", "valid_gemini_api_key_1234567890")
+    get_settings.cache_clear()
+
+    prod_app = create_app()
+    client = TestClient(prod_app)
+
+    assert client.get("/docs").status_code == 404
+    assert client.get("/redoc").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+
+
+def test_request_id_header_propagated_and_generated():
+    client = TestClient(app)
+
+    res_propagated = client.get("/health", headers={"X-Request-Id": "req-custom-123"})
+    assert res_propagated.status_code == 200
+    assert res_propagated.headers.get("x-request-id") == "req-custom-123"
+
+    res_generated = client.get("/health")
+    assert res_generated.status_code == 200
+    assert res_generated.headers.get("x-request-id")
