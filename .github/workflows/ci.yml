@@ -2,13 +2,15 @@ name: CI - AI Service
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, 'release/**']
   pull_request:
     branches: [main, develop]
 
 jobs:
   test-and-lint:
     runs-on: ubuntu-latest
+    env:
+      ENVIRONMENT: development
 
     steps:
       - name: Checkout repository
@@ -29,7 +31,12 @@ jobs:
         run: ruff check .
 
       - name: Run unit and integration tests
-        run: pytest -q
+        run: pytest -v
+
+      - name: Security dependency audit
+        run: |
+          pip install --quiet pip-audit
+          pip-audit -r requirements.txt --desc
 
       - name: Build Docker image
         run: docker build -t codescribe-ai .
