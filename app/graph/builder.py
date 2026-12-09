@@ -8,13 +8,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy, Send
 
 from app.config import get_settings
-from app.core.exceptions import (
-    AiTimeoutException,
-    AiUnavailableException,
-    GitHubRateLimitException,
-    RepoEmptyException,
-    RepoNotFoundException,
-)
+from app.core.exceptions import AiTimeoutException, AiUnavailableException
 from app.graph.nodes import (
     compose_node,
     fetch_repo_node,
@@ -26,18 +20,12 @@ from app.graph.nodes import (
 from app.graph.state import AnalysisState, GroupPayload
 from app.services.llm_service import LLMService
 
-
-def is_transient_error(exc: Exception) -> bool:
-    """Filtro para RetryPolicy: reintenta únicamente errores transitorios (M-12.4)."""
-    if isinstance(exc, (RepoNotFoundException, RepoEmptyException)):
-        return False
-    if isinstance(exc, (AiTimeoutException, AiUnavailableException, GitHubRateLimitException)):
-        return True
-    err_str = str(exc).lower()
-    return any(
-        k in err_str
-        for k in ["429", "503", "504", "timeout", "timed out", "rate limit", "quota", "temporarily unavailable"]
-    )
+TRANSIENT_RETRY_EXCEPTIONS = (
+    AiTimeoutException,
+    AiUnavailableException,
+    TimeoutError,
+    ConnectionError,
+)
 
 
 def route_after_select_files(state: AnalysisState) -> str:
@@ -93,16 +81,16 @@ def build_analysis_graph(
 
     # Políticas de reintento ante errores transitorios de red o cuota (M-12.4)
     llm_retry_policy = RetryPolicy(
-        max_attempts=3,
+        max_attempts=2,
         initial_interval=1.0,
         backoff_factor=2.0,
-        retry_on=is_transient_error,
+        retry_on=TRANSIENT_RETRY_EXCEPTIONS,
     )
     github_retry_policy = RetryPolicy(
         max_attempts=2,
         initial_interval=1.0,
         backoff_factor=2.0,
-        retry_on=is_transient_error,
+        retry_on=TRANSIENT_RETRY_EXCEPTIONS,
     )
 
     # 1. Registro de nodos
@@ -146,9 +134,10 @@ def build_analysis_graph(
         {"compose": "compose", END: END},
     )
 
-    # 3. Checkpointer opcional (stateless en producción, in-memory solo con DEBUG_GRAPH=true) (M-12.5)
+    # 3. Checkpointer opcional (stateless en producción, in-memory solo con DEBUG_GRAPH=true fuera de producción) (M-12.5)
     selected_checkpointer = checkpointer
-    if selected_checkpointer is None and settings.debug_graph:
+    is_prod = (settings.environment or "").strip().lower() == "production"
+    if selected_checkpointer is None and settings.debug_graph and not is_prod:
         selected_checkpointer = MemorySaver()
 
     return builder.compile(checkpointer=selected_checkpointer)

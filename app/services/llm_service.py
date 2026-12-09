@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 from typing import Any, List, Optional, Tuple
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -12,12 +13,13 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
-from app.core.exceptions import AiTimeoutException, AiUnavailableException
+from app.core.exceptions import AiTimeoutException, AiUnavailableException, ServiceException
 from app.prompts.architecture_prompts import (
     CORRECTION_PROMPT_TEMPLATE,
     DOCUMENTATION_PROMPT_TEMPLATE,
     GROUP_SUMMARY_PROMPT_TEMPLATE,
     MAP_REDUCE_COMPOSE_PROMPT_TEMPLATE,
+    wrap_untrusted_repo_file,
 )
 from app.utils.sanitizer import sanitize_llm_markdown
 
@@ -25,13 +27,43 @@ logger = logging.getLogger(__name__)
 
 VERIFIED_GEMINI_MODELS = [
     "gemini-3.8-flash",
-    "gemini-3.5-flash",
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 ]
+
+_TERMINAL_4XX_CODE_MAP = {
+    400: ("AI_BAD_REQUEST", "Solicitud inválida rechazada por el proveedor de IA (400)."),
+    422: ("AI_UNPROCESSABLE", "Contenido no procesable por el proveedor de IA (422)."),
+    401: ("AI_AUTH_ERROR", "Credenciales de IA inválidas o no autenticadas (401)."),
+    403: ("AI_PERMISSION_DENIED", "Permisos insuficientes para acceder al modelo de IA (403)."),
+    404: ("AI_MODEL_NOT_FOUND", "El modelo de IA solicitado no fue encontrado (404)."),
+}
+_TERMINAL_4XX_NAME_TO_STATUS = {
+    "invalidargument": 400,
+    "badrequesterror": 400,
+    "unprocessableentity": 422,
+    "unauthenticated": 401,
+    "authenticationerror": 401,
+    "permissiondenied": 403,
+    "notfound": 404,
+}
+_TERMINAL_4XX_REGEX = re.compile(
+    r"\b(400|401|403|404|422)\b|invalid[_\s]?argument|permission[_\s]?denied|unauthenticated|not[_\s]?found",
+    re.IGNORECASE,
+)
+_TRANSIENT_ERROR_NAMES = {
+    "resourceexhausted",
+    "serviceunavailable",
+    "internalservererror",
+    "toomanyrequests",
+    "deadlineexceeded",
+    "apiconnectionerror",
+    "servererror",
+}
+_TRANSIENT_ERROR_REGEX = re.compile(
+    r"\b(429|500|503|504)\b|resource[_\s]?exhausted|service[_\s]?unavailable|rate\s*limit|too\s*many\s*requests|timeout|timed\s*out|connection\s*(reset|aborted|refused|error)|temporarily\s*unavailable",
+    re.IGNORECASE,
+)
 
 
 class ModuleSummarySchema(BaseModel):
@@ -49,61 +81,172 @@ class LLMService:
     def __init__(self, custom_llm: Optional[BaseChatModel] = None):
         self.settings = get_settings()
         self.custom_llm = custom_llm
+        self._model_candidates: List[BaseChatModel] = []
         self._init_observability()
         self.chain = self._build_main_chain()
 
     def _init_observability(self) -> None:
         """Configura opcionalmente trazas con LangSmith si está habilitado sin filtrar código de usuarios."""
-        if self.settings.langsmith_tracing and self.settings.langsmith_api_key:
+        is_prod = (self.settings.environment or "").strip().lower() == "production"
+        explicit_tracing = (
+            "langsmith_tracing" in self.settings.model_fields_set and self.settings.langsmith_tracing
+        )
+        should_enable = bool(
+            self.settings.langsmith_tracing
+            and self.settings.langsmith_api_key
+            and (not is_prod or explicit_tracing)
+        )
+        if should_enable:
             os.environ["LANGSMITH_TRACING"] = "true"
             os.environ["LANGSMITH_API_KEY"] = self.settings.langsmith_api_key
-            logger.info("Observabilidad con LangSmith activada mediante variables de entorno")
+            os.environ["LANGSMITH_HIDE_INPUTS"] = "true"
+            os.environ["LANGSMITH_HIDE_OUTPUTS"] = "true"
+            logger.info("Observabilidad con LangSmith activada mediante variables de entorno (inputs/outputs ocultos)")
         else:
             os.environ["LANGSMITH_TRACING"] = "false"
+            os.environ["LANGCHAIN_TRACING_V2"] = "false"
 
     def _build_llm(self, model_name: str) -> BaseChatModel:
-        """Construye una instancia de ChatGoogleGenerativeAI con timeout explícito y reintentos (M-6)."""
+        """Construye una instancia de ChatGoogleGenerativeAI con timeout explícito y sin reintentos internos (M-6)."""
         api_key = self.settings.gemini_api_key or os.getenv("GOOGLE_API_KEY", "")
         if not api_key:
             raise AiUnavailableException(
                 "La clave de Google Gemini (GEMINI_API_KEY / GOOGLE_API_KEY) no está configurada."
             )
 
-        llm = ChatGoogleGenerativeAI(
+        return ChatGoogleGenerativeAI(
             model=model_name,
             google_api_key=api_key,
             temperature=0.1,
             timeout=float(self.settings.gemini_timeout_seconds),
+            max_retries=0,
+            max_output_tokens=self.settings.gemini_max_output_tokens,
         )
-        return llm
 
     def _build_main_chain(self) -> Any:
-        """Construye la cadena principal con fallbacks entre modelos y retry con backoff (M-6, M-11.2)."""
+        """Construye la cadena principal y candidatos de fallback desde configuración (M-6, M-11.2)."""
         if self.custom_llm is not None:
+            self._model_candidates = [self.custom_llm]
             return self.custom_llm
 
         primary_model = self.settings.gemini_model or "gemini-3.8-flash"
-        fallback_models = ["gemini-3.5-flash", "gemini-2.5-pro"]
-        if primary_model in fallback_models:
-            fallback_models.remove(primary_model)
+        fallback_models = [
+            model for model in self.settings.gemini_fallback_models if model and model != primary_model
+        ]
 
         try:
-            primary_llm = self._build_llm(primary_model).with_retry(
-                stop_after_attempt=3,
-                wait_exponential_jitter=True,
-            )
-
-            fallback_llms = [
-                self._build_llm(m).with_retry(stop_after_attempt=2)
-                for m in fallback_models
-            ]
+            primary_llm = self._build_llm(primary_model)
+            fallback_llms = [self._build_llm(m) for m in fallback_models]
+            self._model_candidates = [primary_llm, *fallback_llms]
 
             if fallback_llms:
                 return primary_llm.with_fallbacks(fallback_llms)
             return primary_llm
         except Exception as exc:
-            logger.warning(f"No se pudo inicializar ChatGoogleGenerativeAI en constructor: {exc}")
+            logger.warning(f"No se pudo inicializar ChatGoogleGenerativeAI en constructor: {type(exc).__name__}")
+            self._model_candidates = []
             return None
+
+    @staticmethod
+    def _iter_exception_chain(exc: BaseException):
+        current: Optional[BaseException] = exc
+        seen = set()
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            yield current
+            current = current.__cause__ or current.__context__
+
+    @classmethod
+    def _classify_terminal_4xx(cls, exc: BaseException) -> Optional[ServiceException]:
+        """Clasifica errores 4xx terminales en ServiceException sin reintentos ni cascada."""
+        if isinstance(exc, ServiceException) and not isinstance(exc, (AiTimeoutException, AiUnavailableException)):
+            return exc
+
+        for err in cls._iter_exception_chain(exc):
+            for attr in ("status_code", "code", "status"):
+                val = getattr(err, attr, None)
+                if isinstance(val, int) and val in _TERMINAL_4XX_CODE_MAP:
+                    code, msg = _TERMINAL_4XX_CODE_MAP[val]
+                    return ServiceException(code=code, message=msg, status_code=val)
+
+            cls_name = type(err).__name__.lower()
+            if cls_name in _TERMINAL_4XX_NAME_TO_STATUS:
+                status_val = _TERMINAL_4XX_NAME_TO_STATUS[cls_name]
+                code, msg = _TERMINAL_4XX_CODE_MAP[status_val]
+                return ServiceException(code=code, message=msg, status_code=status_val)
+
+            match = _TERMINAL_4XX_REGEX.search(str(err))
+            if match:
+                token = match.group(0).lower().replace(" ", "").replace("_", "")
+                if token.isdigit() and int(token) in _TERMINAL_4XX_CODE_MAP:
+                    status_val = int(token)
+                else:
+                    status_val = _TERMINAL_4XX_NAME_TO_STATUS.get(token, 400)
+                code, msg = _TERMINAL_4XX_CODE_MAP[status_val]
+                return ServiceException(code=code, message=msg, status_code=status_val)
+
+        return None
+
+    @classmethod
+    def _is_transient_error(cls, exc: BaseException) -> bool:
+        """Determina si una excepción corresponde a un error transitorio reintentable."""
+        if cls._classify_terminal_4xx(exc) is not None:
+            return False
+
+        for err in cls._iter_exception_chain(exc):
+            if isinstance(err, (TimeoutError, asyncio.TimeoutError, ConnectionError, AiTimeoutException, AiUnavailableException)):
+                return True
+            for attr in ("status_code", "code", "status"):
+                val = getattr(err, attr, None)
+                if isinstance(val, int) and val in (429, 500, 503, 504):
+                    return True
+            if type(err).__name__.lower() in _TRANSIENT_ERROR_NAMES:
+                return True
+            if _TRANSIENT_ERROR_REGEX.search(str(err)):
+                return True
+
+        return False
+
+    @classmethod
+    def _is_timeout_error(cls, exc: BaseException) -> bool:
+        for err in cls._iter_exception_chain(exc):
+            if isinstance(err, (TimeoutError, asyncio.TimeoutError, AiTimeoutException)):
+                return True
+            if "timeout" in str(err).lower() or "timed out" in str(err).lower():
+                return True
+        return False
+
+    async def _invoke_with_transient_retry(
+        self,
+        prompt_template: Any,
+        inputs: dict,
+        model: BaseChatModel,
+        max_attempts: int = 2,
+    ) -> Any:
+        """Invoca el runnable con un máximo de 2 intentos totales únicamente ante errores transitorios."""
+        chain = prompt_template | model
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await chain.ainvoke(inputs)
+            except Exception as exc:
+                terminal = self._classify_terminal_4xx(exc)
+                if terminal is not None:
+                    raise terminal from exc
+
+                last_exc = exc
+                if attempt < max_attempts and self._is_transient_error(exc):
+                    logger.warning(
+                        f"Error transitorio en llamada LLM ({type(exc).__name__}), "
+                        f"reintento {attempt}/{max_attempts - 1}"
+                    )
+                    await asyncio.sleep(0.1 * attempt)
+                    continue
+                raise
+
+        if last_exc is not None:
+            raise last_exc
 
     def get_llm(self) -> BaseChatModel:
         """Devuelve el modelo configurado o genera una excepción tipificada si no está disponible."""
@@ -165,44 +308,75 @@ class LLMService:
         llm: Optional[BaseChatModel] = None,
     ) -> Tuple[str, int]:
         """Invoca un Runnable LCEL interceptando el AIMessage para extraer tokens reales de usage_metadata (M-11.5)."""
-        model = llm or self.get_llm()
-        chain = prompt_template | model
+        if llm is not None:
+            candidates = [llm]
+        elif self.custom_llm is not None:
+            candidates = [self.custom_llm]
+        else:
+            if not self._model_candidates:
+                self.chain = self._build_main_chain()
+            if not self._model_candidates:
+                raise AiUnavailableException(
+                    "El cliente de Google Gemini no está inicializado. Verifica GEMINI_API_KEY o GOOGLE_API_KEY."
+                )
+            candidates = self._model_candidates
 
-        try:
-            response = await chain.ainvoke(inputs)
+        last_exc: Optional[Exception] = None
+        response: Any = None
 
-            if isinstance(response, AIMessage):
-                text = self._extract_text_from_ai_message(response.content)
-                metadata = getattr(response, "usage_metadata", None) or {}
-                tokens_used = metadata.get("total_tokens", 0)
-            elif isinstance(response, str):
-                text = response
-                tokens_used = len(response) // 4
-            else:
-                try:
-                    text = StrOutputParser().invoke(response)
-                except Exception:
-                    text = self._extract_text_from_ai_message(response)
-                tokens_used = 0
+        for idx, candidate_model in enumerate(candidates):
+            try:
+                response = await self._invoke_with_transient_retry(
+                    prompt_template, inputs, candidate_model, max_attempts=2
+                )
+                last_exc = None
+                break
+            except ServiceException as se:
+                if not isinstance(se, (AiTimeoutException, AiUnavailableException)):
+                    raise
+                last_exc = se
+                if idx < len(candidates) - 1:
+                    logger.warning(f"Fallo en modelo candidato #{idx}, conmutando a modelo fallback")
+                    continue
+            except Exception as exc:
+                last_exc = exc
+                if idx < len(candidates) - 1 and self._is_transient_error(exc):
+                    logger.warning(
+                        f"Error transitorio agotado en modelo candidato #{idx} ({type(exc).__name__}), "
+                        "conmutando a modelo fallback"
+                    )
+                    continue
+                break
 
-            text = self._unwrap_raw_content_string(text)
-            return text, tokens_used
-
-        except asyncio.TimeoutError:
-            logger.error(f"Timeout de {self.settings.gemini_timeout_seconds}s en llamada LCEL a Gemini")
-            raise AiTimeoutException(
-                f"El tiempo de espera para generar la documentación ha expirado ({self.settings.gemini_timeout_seconds}s)."
-            )
-        except Exception as exc:
-            err_str = str(exc).lower()
-            if "timeout" in err_str or "timed out" in err_str:
+        if last_exc is not None:
+            if isinstance(last_exc, ServiceException):
+                raise last_exc
+            if self._is_timeout_error(last_exc):
+                logger.error(f"Timeout de {self.settings.gemini_timeout_seconds}s en llamada LCEL a Gemini")
                 raise AiTimeoutException(
-                    "El tiempo de espera de la solicitud a Gemini ha expirado."
-                ) from exc
-            logger.error(f"Error invocando cadena LCEL: {exc}")
+                    f"El tiempo de espera para generar la documentación ha expirado ({self.settings.gemini_timeout_seconds}s)."
+                ) from last_exc
+            logger.error(f"Error invocando cadena LCEL: {type(last_exc).__name__}")
             raise AiUnavailableException(
-                f"Fallo en la generación de documentación con Gemini ({exc})."
-            ) from exc
+                "Fallo en la generación de documentación con Gemini."
+            ) from last_exc
+
+        if isinstance(response, AIMessage):
+            text = self._extract_text_from_ai_message(response.content)
+            metadata = getattr(response, "usage_metadata", None) or {}
+            tokens_used = metadata.get("total_tokens", 0)
+        elif isinstance(response, str):
+            text = response
+            tokens_used = len(response) // 4
+        else:
+            try:
+                text = StrOutputParser().invoke(response)
+            except Exception:
+                text = self._extract_text_from_ai_message(response)
+            tokens_used = 0
+
+        text = self._unwrap_raw_content_string(text)
+        return text, tokens_used
 
     async def generate_full_architecture_docs(
         self,
@@ -215,13 +389,21 @@ class LLMService:
         llm: Optional[BaseChatModel] = None,
     ) -> Tuple[str, int]:
         """Ruta directa LCEL: genera el documento completo cuando el contenido cabe en MAX_BUNDLE_CHARS (M-11.2)."""
+        raw_bundle = source_code_bundle[: self.settings.max_bundle_chars]
+        if raw_bundle and "<untrusted_repo_file" not in raw_bundle:
+            raw_bundle = wrap_untrusted_repo_file("source_bundle", raw_bundle)
+
         inputs = {
             "repo_url": repo_url,
             "repo_name": repo_name,
             "file_tree": file_tree,
-            "manifest_content": manifest_content[:4000] if manifest_content else "Sin manifiesto.",
-            "readme_content": readme_content[:4000] if readme_content else "Sin README provisto.",
-            "source_code_bundle": source_code_bundle[: self.settings.max_bundle_chars],
+            "manifest_content": wrap_untrusted_repo_file("manifest", manifest_content[:4000])
+            if manifest_content
+            else "Sin manifiesto.",
+            "readme_content": wrap_untrusted_repo_file("README", readme_content[:4000])
+            if readme_content
+            else "Sin README provisto.",
+            "source_code_bundle": raw_bundle,
         }
 
         text, tokens_used = await self._invoke_chain_with_tokens(
@@ -246,10 +428,13 @@ class LLMService:
         llm: Optional[BaseChatModel] = None,
     ) -> Tuple[str, int]:
         """Fase MAP de Map-Reduce: resume un grupo de archivos en paralelo (M-11.3)."""
+        bundle = group_files_bundle
+        if bundle and "<untrusted_repo_file" not in bundle:
+            bundle = wrap_untrusted_repo_file(group_name, bundle)
         inputs = {
             "group_name": group_name,
             "repo_name": repo_name,
-            "group_files_bundle": group_files_bundle,
+            "group_files_bundle": bundle,
         }
         text, tokens_used = await self._invoke_chain_with_tokens(
             GROUP_SUMMARY_PROMPT_TEMPLATE, inputs, llm=llm
@@ -271,8 +456,12 @@ class LLMService:
             "repo_url": repo_url,
             "repo_name": repo_name,
             "file_tree": file_tree,
-            "manifest_content": manifest_content[:4000] if manifest_content else "Sin manifiesto.",
-            "readme_content": readme_content[:4000] if readme_content else "Sin README provisto.",
+            "manifest_content": wrap_untrusted_repo_file("manifest", manifest_content[:4000])
+            if manifest_content
+            else "Sin manifiesto.",
+            "readme_content": wrap_untrusted_repo_file("README", readme_content[:4000])
+            if readme_content
+            else "Sin README provisto.",
             "modules_summaries": modules_summaries,
         }
         text, tokens_used = await self._invoke_chain_with_tokens(

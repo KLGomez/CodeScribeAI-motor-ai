@@ -7,12 +7,14 @@ import time
 from pydantic import SecretStr
 
 from app.config import get_settings
-from app.core.exceptions import RepoEmptyException
+from app.core.exceptions import AiTimeoutException, RepoEmptyException
 from app.core.github_client import fetch_repository_files
 from app.core.prioritizer import prioritize_files
 from app.graph.builder import build_analysis_graph
+from app.prompts.architecture_prompts import wrap_untrusted_repo_file
 from app.schemas.response import AnalyzeResponse
 from app.services.llm_service import LLMService
+from app.utils.sanitizer import sanitize_llm_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -42,14 +44,26 @@ class AnalyzerService:
                 "attempts": 0,
             }
 
-            final_state = await self.graph.ainvoke(initial_state)
+            try:
+                final_state = await asyncio.wait_for(
+                    self.graph.ainvoke(initial_state),
+                    timeout=float(settings.analysis_timeout_seconds),
+                )
+            except asyncio.TimeoutError as exc:
+                logger.error(
+                    f"[{job_id}] Tiempo máximo de análisis excedido ({settings.analysis_timeout_seconds}s)"
+                )
+                raise AiTimeoutException(
+                    f"El análisis excedió el tiempo máximo permitido ({settings.analysis_timeout_seconds}s)."
+                ) from exc
 
             duration_ms = int((time.time() - start_time) * 1000)
             sections = final_state.get("sections") or ["Documentación General"]
             tokens_used = final_state.get("tokens_used", 0)
+            sanitized_markdown = sanitize_llm_markdown(final_state.get("document", ""))
 
             return AnalyzeResponse(
-                markdown=final_state.get("document", ""),
+                markdown=sanitized_markdown,
                 tokensUsed=tokens_used,
                 durationMs=duration_ms,
                 sections=sections,
@@ -82,13 +96,13 @@ class AnalyzerService:
                 readme_content = content
             else:
                 if len(source_code_parts) < settings.max_source_files and total_bundle_chars < settings.max_bundle_chars:
-                    ext = filepath.split(".")[-1]
                     file_slice = content[: settings.max_chars_per_file]
-                    part_str = f"### Archivo: `{filepath}`\n```{ext}\n{file_slice}\n```"
+                    part_str = wrap_untrusted_repo_file(filepath, file_slice)
                     source_code_parts.append(part_str)
                     total_bundle_chars += len(part_str)
 
-        file_tree = "\n".join(file_tree_lines)
+        tree_paths = getattr(repo_result, "file_tree", None) or file_tree_lines
+        file_tree = "\n".join(tree_paths)
         source_code_bundle = "\n\n".join(source_code_parts)
         repo_name = repo_url.rstrip("/").split("/")[-1].replace(".git", "")
 
@@ -100,6 +114,7 @@ class AnalyzerService:
             readme_content=readme_content,
             source_code_bundle=source_code_bundle,
         )
+        full_markdown = sanitize_llm_markdown(full_markdown)
 
         sections = []
         for line in full_markdown.splitlines():
