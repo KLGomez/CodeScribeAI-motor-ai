@@ -16,6 +16,17 @@ KNOWN_PLACEHOLDERS = {
 }
 
 
+DEFAULT_GEMINI_FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+
+
+def _parse_comma_separated_list(value: Union[List[str], str]) -> List[str]:
+    if isinstance(value, str):
+        if not value.strip():
+            return []
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return value or []
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -29,7 +40,11 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
+    gemini_fallback_models: Union[List[str], str] = list(DEFAULT_GEMINI_FALLBACK_MODELS)
+    gemini_max_output_tokens: int = 8192
     gemini_timeout_seconds: int = 60
+    analysis_timeout_seconds: int = 300
+    pause_analyses: bool = False
 
     ai_service_secret: str = ""
     internal_secret: str = ""
@@ -54,25 +69,31 @@ class Settings(BaseSettings):
 
     # Network & CORS
     cors_origins: Union[List[str], str] = []
+    allowed_origins: Union[List[str], str] = []
 
-    @field_validator("cors_origins", mode="before")
+    @field_validator("cors_origins", "allowed_origins", "gemini_fallback_models", mode="before")
     @classmethod
-    def parse_cors_origins(cls, value: Union[List[str], str]) -> List[str]:
-        if isinstance(value, str):
-            if not value.strip():
-                return []
-            return [origin.strip() for origin in value.split(",") if origin.strip()]
-        return value or []
+    def parse_list_fields(cls, value: Union[List[str], str]) -> List[str]:
+        return _parse_comma_separated_list(value)
 
     @model_validator(mode="after")
     def validate_and_normalize(self) -> "Settings":
-        # Synchronize ai_service_secret and internal_secret
-        effective_secret = self.internal_secret or self.ai_service_secret or os.getenv("INTERNAL_SECRET", "")
+        # Synchronize ai_service_secret and internal_secret without overriding explicit kwargs
+        effective_secret = self.internal_secret or self.ai_service_secret
         self.ai_service_secret = effective_secret
         self.internal_secret = effective_secret
 
-        effective_gemini_key = self.gemini_api_key or os.getenv("GOOGLE_API_KEY", "")
-        self.gemini_api_key = effective_gemini_key
+        if not self.gemini_api_key:
+            self.gemini_api_key = os.getenv("GOOGLE_API_KEY", "")
+
+        fallback_single = os.getenv("GEMINI_FALLBACK_MODEL", "").strip()
+        if fallback_single and "gemini_fallback_models" not in self.model_fields_set:
+            self.gemini_fallback_models = [fallback_single] + [
+                m for m in self.gemini_fallback_models if m != fallback_single
+            ]
+
+        if not self.cors_origins and self.allowed_origins:
+            self.cors_origins = list(self.allowed_origins)
 
         env = (self.environment or "").strip().lower()
 

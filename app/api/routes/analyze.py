@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from functools import lru_cache
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -14,8 +15,12 @@ from app.services.analyzer import AnalyzerService
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-_analyzer = AnalyzerService()
 _semaphore: Optional[asyncio.Semaphore] = None
+
+
+@lru_cache
+def get_analyzer() -> AnalyzerService:
+    return AnalyzerService()
 
 
 def get_semaphore() -> asyncio.Semaphore:
@@ -30,7 +35,18 @@ def get_semaphore() -> asyncio.Semaphore:
 async def analyze_repository(
     request: AnalyzeRequest,
     _: None = Depends(verify_internal_secret),
+    analyzer: AnalyzerService = Depends(get_analyzer),
 ) -> AnalyzeResponse:
+    settings = get_settings()
+    if settings.pause_analyses:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "SERVICE_PAUSED",
+                "message": "Servicio temporalmente pausado por mantenimiento.",
+            },
+        )
+
     # Notice: request.githubToken is SecretStr, repr masks it as **********
     logger.info(f"Received analysis request for job {request.jobId} -> {request.repoUrl}")
 
@@ -49,7 +65,7 @@ async def analyze_repository(
         )
 
     try:
-        return await _analyzer.analyze(
+        return await analyzer.analyze(
             repo_url=request.repoUrl,
             github_token=request.githubToken.get_secret_value(),
             job_id=request.jobId,
@@ -67,7 +83,10 @@ async def analyze_repository(
             detail={"code": "INVALID_REQUEST", "message": str(ve)},
         )
     except Exception as exc:
-        logger.error(f"Unexpected error processing job {request.jobId}: {exc}", exc_info=True)
+        logger.error(
+            f"Unexpected error processing job {request.jobId}: {type(exc).__name__}",
+            exc_info=False,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={

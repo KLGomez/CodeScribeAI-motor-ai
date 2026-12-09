@@ -2,10 +2,10 @@ import base64
 import logging
 import os
 import re
-from dataclasses import dataclass
-from typing import Dict
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 
-from github import Github, GithubException
+from github import Auth, BadCredentialsException, Github, GithubException
 
 from app.config import get_settings
 from app.core.exceptions import (
@@ -28,6 +28,12 @@ SKIP_EXTENSIONS = {
     ".min.js", ".min.css", ".exe", ".bin", ".pyc", ".iso",
 }
 
+SENSITIVE_EXTENSIONS = {".pem", ".key", ".p12", ".pfx", ".jks"}
+
+ALLOWED_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
+
+SENSITIVE_FILENAMES = {"id_rsa", "id_ed25519", "credentials.json"}
+
 SKIP_FILENAMES = {
     "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lockb",
     "cargo.lock", "poetry.lock", "composer.lock", "gemfile.lock",
@@ -40,6 +46,8 @@ SKIP_DIRS = {
     "coverage", ".nyc_output", ".cache", "public",
 }
 
+MAX_FILE_TREE_PATHS = 200
+
 
 @dataclass
 class RepositoryFilesResult:
@@ -47,6 +55,7 @@ class RepositoryFilesResult:
     files_analyzed: int
     files_total: int
     truncated: bool
+    file_tree: List[str] = field(default_factory=list)
 
 
 def parse_github_url(url: str) -> tuple[str, str]:
@@ -75,12 +84,25 @@ def parse_github_url(url: str) -> tuple[str, str]:
     return owner, repo
 
 
+def _is_sensitive_file(filename_lower: str) -> bool:
+    if (filename_lower == ".env" or filename_lower.startswith(".env.")) and filename_lower not in ALLOWED_ENV_TEMPLATES:
+        return True
+    if filename_lower in SENSITIVE_FILENAMES:
+        return True
+    if filename_lower.startswith("service-account") and filename_lower.endswith(".json"):
+        return True
+    if "secret" in filename_lower and filename_lower.endswith(".json"):
+        return True
+    ext = "." + filename_lower.rsplit(".", 1)[-1] if "." in filename_lower else ""
+    return ext in SENSITIVE_EXTENSIONS
+
+
 def _is_valid_file_path(path: str, size: int | None, max_kb: int) -> bool:
     parts = path.split("/")
     if any(part.lower() in SKIP_DIRS for part in parts[:-1]):
         return False
     filename = parts[-1].lower()
-    if filename in SKIP_FILENAMES:
+    if filename in SKIP_FILENAMES or _is_sensitive_file(filename):
         return False
     ext = "." + filename.rsplit(".", 1)[-1] if "." in filename else ""
     if ext in SKIP_EXTENSIONS or filename.endswith(".min.js") or filename.endswith(".min.css"):
@@ -88,6 +110,47 @@ def _is_valid_file_path(path: str, size: int | None, max_kb: int) -> bool:
     if size is not None and size > max_kb * 1024:
         return False
     return True
+
+
+def _normalize_github_token(token: Optional[str]) -> Optional[str]:
+    if not token or token == "demo_ephemeral_token" or token.startswith("ghp_demo"):
+        return None
+    return token
+
+
+def _create_github_client(token: Optional[str]) -> Github:
+    return Github(auth=Auth.Token(token)) if token else Github()
+
+
+def _resolve_repository_with_fallback(owner: str, repo_name: str, candidate_tokens: List[Optional[str]]):
+    last_exc: Optional[Exception] = None
+    for idx, token in enumerate(candidate_tokens):
+        client = _create_github_client(token)
+        try:
+            return client.get_repo(f"{owner}/{repo_name}")
+        except BadCredentialsException as exc:
+            last_exc = exc
+            logger.warning("GitHub credentials rejected (401) for candidate #%d, trying next fallback", idx)
+            continue
+        except GithubException as exc:
+            last_exc = exc
+            status_code = getattr(exc, "status", None)
+            msg = str(exc).lower()
+            if status_code == 401:
+                logger.warning("GitHub credentials rejected (401) for candidate #%d, trying next fallback", idx)
+                continue
+            if status_code == 404:
+                raise RepoNotFoundException()
+            if status_code in (403, 429) or "rate limit" in msg:
+                raise GitHubRateLimitException()
+            if idx < len(candidate_tokens) - 1:
+                logger.warning("GitHub access failed for candidate #%d (%s), trying next fallback", idx, status_code)
+                continue
+            err_msg = exc.data.get("message", str(exc)) if isinstance(getattr(exc, "data", None), dict) else str(exc)
+            raise ValueError(f"Cannot access repository {owner}/{repo_name}: {err_msg}")
+
+    err_detail = str(last_exc) if last_exc else "authentication failed"
+    raise ValueError(f"Cannot access repository {owner}/{repo_name}: {err_detail}")
 
 
 def fetch_repository_files(repo_url: str, github_token: str) -> RepositoryFilesResult:
@@ -98,50 +161,33 @@ def fetch_repository_files(repo_url: str, github_token: str) -> RepositoryFilesR
     """
     settings = get_settings()
 
-    # Determine token: user token -> server fallback token -> env var GITHUB_TOKEN
-    token = github_token if github_token and not github_token.startswith("ghp_demo") else None
-    if not token:
-        token = settings.github_fallback_token or os.getenv("GITHUB_TOKEN") or None
+    user_token = _normalize_github_token(github_token)
+    fallback_token = _normalize_github_token(settings.github_fallback_token or os.getenv("GITHUB_TOKEN"))
 
-    g = Github(token)
+    candidate_tokens: List[Optional[str]] = []
+    if user_token:
+        candidate_tokens.append(user_token)
+    if fallback_token and fallback_token not in candidate_tokens:
+        candidate_tokens.append(fallback_token)
+    candidate_tokens.append(None)
+
     owner, repo_name = parse_github_url(repo_url)
-
-    try:
-        repo = g.get_repo(f"{owner}/{repo_name}")
-    except GithubException as e:
-        status_code = getattr(e, "status", None)
-        msg = str(e).lower()
-        if status_code == 404:
-            raise RepoNotFoundException()
-        if status_code in (403, 429) or "rate limit" in msg:
-            raise GitHubRateLimitException()
-
-        logger.warning(f"Could not connect via token, trying anonymous: {e}")
-        try:
-            repo = Github().get_repo(f"{owner}/{repo_name}")
-        except GithubException as exc:
-            s_code = getattr(exc, "status", None)
-            m_str = str(exc).lower()
-            if s_code == 404:
-                raise RepoNotFoundException()
-            if s_code in (403, 429) or "rate limit" in m_str:
-                raise GitHubRateLimitException()
-            raise ValueError(f"Cannot access repository {owner}/{repo_name}: {exc.data.get('message', str(exc))}")
+    repo = _resolve_repository_with_fallback(owner, repo_name, candidate_tokens)
 
     # Try Git Trees API first (drastically reduces requests from N to ~1 + blob downloads)
     try:
         return _fetch_via_git_tree(
             repo,
-            max_files=settings.max_source_files,
+            max_files=settings.max_files_per_repo,
             max_kb=settings.max_file_size_kb,
             max_chars=settings.max_chars_per_file,
         )
     except (RepoNotFoundException, GitHubRateLimitException, RepoEmptyException):
         raise
     except Exception as e:
-        logger.warning(f"Git Trees API failed for {owner}/{repo_name} ({e}), falling back to standard traversal")
+        logger.warning(f"Git Trees API failed for {owner}/{repo_name} ({type(e).__name__}), falling back to standard traversal")
         files: Dict[str, str] = {}
-        _traverse(repo, "", files, settings.max_source_files, settings.max_file_size_kb, settings.max_chars_per_file)
+        _traverse(repo, "", files, settings.max_files_per_repo, settings.max_file_size_kb, settings.max_chars_per_file)
         if not files:
             raise RepoEmptyException()
         return RepositoryFilesResult(
@@ -149,6 +195,7 @@ def fetch_repository_files(repo_url: str, github_token: str) -> RepositoryFilesR
             files_analyzed=len(files),
             files_total=len(files),
             truncated=False,
+            file_tree=list(files.keys())[:MAX_FILE_TREE_PATHS],
         )
 
 
@@ -181,6 +228,9 @@ def _fetch_via_git_tree(repo, max_files: int, max_kb: int, max_chars: int) -> Re
     if not candidate_elements:
         raise RepoEmptyException()
 
+    # Build file_tree from filtered Git Tree paths before truncating blobs to max_files_per_repo
+    file_tree_paths = [item.path for item in candidate_elements[:MAX_FILE_TREE_PATHS]]
+
     # Prioritize candidate files using domain heuristics
     candidate_elements.sort(key=lambda item: (score_filepath(item.path), len(item.path)))
     selected_elements = candidate_elements[:max_files]
@@ -212,6 +262,7 @@ def _fetch_via_git_tree(repo, max_files: int, max_kb: int, max_chars: int) -> Re
         files_analyzed=len(files),
         files_total=files_total,
         truncated=is_truncated or (files_total > max_files),
+        file_tree=file_tree_paths,
     )
 
 
