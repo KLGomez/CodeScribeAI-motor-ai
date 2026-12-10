@@ -17,6 +17,7 @@ KNOWN_PLACEHOLDERS = {
 
 
 DEFAULT_GEMINI_FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+ALLOWED_GEMINI_THINKING_LEVELS = ("low", "medium", "high")
 
 
 def _parse_comma_separated_list(value: Union[List[str], str]) -> List[str]:
@@ -41,6 +42,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
     gemini_fallback_models: Union[List[str], str] = list(DEFAULT_GEMINI_FALLBACK_MODELS)
+    gemini_thinking_level: str = "low"
     gemini_max_output_tokens: int = 8192
     gemini_timeout_seconds: int = 60
     analysis_timeout_seconds: int = 300
@@ -75,6 +77,17 @@ class Settings(BaseSettings):
     @classmethod
     def parse_list_fields(cls, value: Union[List[str], str]) -> List[str]:
         return _parse_comma_separated_list(value)
+
+    @field_validator("gemini_thinking_level")
+    @classmethod
+    def validate_gemini_thinking_level(cls, value: str) -> str:
+        normalized = (value or "").strip().lower()
+        if normalized not in ALLOWED_GEMINI_THINKING_LEVELS:
+            raise ValueError(
+                f"[ConfigError] GEMINI_THINKING_LEVEL inválido: '{value}'. "
+                f"Valores permitidos: {', '.join(ALLOWED_GEMINI_THINKING_LEVELS)}"
+            )
+        return normalized
 
     @model_validator(mode="after")
     def validate_and_normalize(self) -> "Settings":

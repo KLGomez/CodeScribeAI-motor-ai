@@ -106,6 +106,12 @@ class LLMService:
             os.environ["LANGSMITH_TRACING"] = "false"
             os.environ["LANGCHAIN_TRACING_V2"] = "false"
 
+    @staticmethod
+    def _supports_thinking_level(model_name: str) -> bool:
+        """Indica si el modelo Gemini soporta el parámetro thinking_level (3.8/3.6)."""
+        normalized = (model_name or "").strip().lower()
+        return "gemini-3.8" in normalized or "gemini-3.6" in normalized
+
     def _build_llm(self, model_name: str) -> BaseChatModel:
         """Construye una instancia de ChatGoogleGenerativeAI con timeout explícito y sin reintentos internos (M-6)."""
         api_key = self.settings.gemini_api_key or os.getenv("GOOGLE_API_KEY", "")
@@ -114,14 +120,18 @@ class LLMService:
                 "La clave de Google Gemini (GEMINI_API_KEY / GOOGLE_API_KEY) no está configurada."
             )
 
-        return ChatGoogleGenerativeAI(
-            model=model_name,
-            google_api_key=api_key,
-            temperature=0.1,
-            timeout=float(self.settings.gemini_timeout_seconds),
-            max_retries=0,
-            max_output_tokens=self.settings.gemini_max_output_tokens,
-        )
+        kwargs: dict[str, Any] = {
+            "model": model_name,
+            "google_api_key": api_key,
+            "temperature": 0.1,
+            "timeout": float(self.settings.gemini_timeout_seconds),
+            "max_retries": 0,
+            "max_output_tokens": self.settings.gemini_max_output_tokens,
+        }
+        if self._supports_thinking_level(model_name):
+            kwargs["thinking_level"] = self.settings.gemini_thinking_level
+
+        return ChatGoogleGenerativeAI(**kwargs)
 
     def _build_main_chain(self) -> Any:
         """Construye la cadena principal y candidatos de fallback desde configuración (M-6, M-11.2)."""

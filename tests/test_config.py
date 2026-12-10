@@ -94,3 +94,16 @@ def test_new_config_defaults():
     assert settings.gemini_max_output_tokens == 8192
     assert settings.analysis_timeout_seconds == 300
     assert settings.pause_analyses is False
+    assert settings.gemini_thinking_level == "low"
+
+
+@pytest.mark.parametrize("level", ["low", "medium", "high", "LOW", "Medium"])
+def test_gemini_thinking_level_valid_values(level):
+    settings = Settings(environment="development", gemini_thinking_level=level)
+    assert settings.gemini_thinking_level == level.lower()
+
+
+@pytest.mark.parametrize("invalid_level", ["minimal", "none", "ultra", ""])
+def test_gemini_thinking_level_rejects_invalid_values(invalid_level):
+    with pytest.raises(ValueError, match="GEMINI_THINKING_LEVEL inválido"):
+        Settings(environment="development", gemini_thinking_level=invalid_level)

@@ -300,3 +300,44 @@ def test_observability_langsmith_flags(monkeypatch):
     assert os.environ.get("LANGSMITH_TRACING") == "true"
     assert os.environ.get("LANGSMITH_HIDE_INPUTS") == "true"
     assert os.environ.get("LANGSMITH_HIDE_OUTPUTS") == "true"
+
+
+def test_build_llm_passes_thinking_level_for_supported_models(monkeypatch):
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    from app.config import get_settings
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("GEMINI_API_KEY", "test_gemini_api_key_123456")
+    monkeypatch.delenv("GEMINI_THINKING_LEVEL", raising=False)
+    get_settings.cache_clear()
+
+    service = LLMService(custom_llm=FakeListChatModel(responses=["ok"]))
+    assert service.settings.gemini_thinking_level == "low"
+
+    llm_38 = service._build_llm("gemini-3.8-flash")
+    assert isinstance(llm_38, ChatGoogleGenerativeAI)
+    assert llm_38.thinking_level == "low"
+
+    llm_36 = service._build_llm("gemini-3.6-flash")
+    assert isinstance(llm_36, ChatGoogleGenerativeAI)
+    assert llm_36.thinking_level == "low"
+
+    llm_35 = service._build_llm("gemini-3.5-flash-lite")
+    assert isinstance(llm_35, ChatGoogleGenerativeAI)
+    assert llm_35.thinking_level is None
+
+
+def test_build_llm_respects_custom_thinking_level(monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("GEMINI_API_KEY", "test_gemini_api_key_123456")
+    monkeypatch.setenv("GEMINI_THINKING_LEVEL", "medium")
+    get_settings.cache_clear()
+
+    service = LLMService(custom_llm=FakeListChatModel(responses=["ok"]))
+    llm_38 = service._build_llm("gemini-3.8-flash")
+    assert llm_38.thinking_level == "medium"
+
+    get_settings.cache_clear()
