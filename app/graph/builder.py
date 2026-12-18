@@ -80,12 +80,7 @@ def build_analysis_graph(
     builder = StateGraph(AnalysisState)
 
     # Políticas de reintento ante errores transitorios de red o cuota (M-12.4)
-    llm_retry_policy = RetryPolicy(
-        max_attempts=2,
-        initial_interval=1.0,
-        backoff_factor=2.0,
-        retry_on=TRANSIENT_RETRY_EXCEPTIONS,
-    )
+    # Los reintentos de Gemini se concentran en LLMService.
     github_retry_policy = RetryPolicy(
         max_attempts=2,
         initial_interval=1.0,
@@ -101,12 +96,12 @@ def build_analysis_graph(
     async def _bound_summarize_group(payload: GroupPayload):
         return await summarize_group_node(payload, llm_service=service)
 
-    builder.add_node("summarize_group", _bound_summarize_group, retry_policy=llm_retry_policy)
+    builder.add_node("summarize_group", _bound_summarize_group)
 
     async def _bound_compose(state: AnalysisState):
         return await compose_node(state, llm_service=service)
 
-    builder.add_node("compose", _bound_compose, retry_policy=llm_retry_policy)
+    builder.add_node("compose", _bound_compose)
     builder.add_node("validate", validate_node)
 
     # 2. Conexión de aristas del flujo

@@ -125,3 +125,9 @@ ruff check .
 # Compilación y verificación de contenedor Docker (no-root)
 docker build -t codescribe-ai .
 ```
+
+## Medición de llamadas y revisión del repositorio
+
+POST /analyze acepta remainingMs como límite adicional, incluida la espera por concurrencia. Las respuestas incluyen commitSha y calls. Cada intento registra model, completed, inputTokens, outputTokens y totalTokens. Los valores desconocidos quedan en null. Si el análisis falla después de comenzar, detail.calls conserva las métricas disponibles. La medición no almacena instrucciones ni código. Los reintentos transitorios de Gemini se limitan a dos intentos por modelo candidato en LLMService.
+
+POST /revision recibe repoUrl y devuelve commitSha o null si no se puede confirmar una revisión pública. Ambos endpoints requieren la credencial interna. La descarga del análisis fija la revisión de la rama predeterminada al comenzar.

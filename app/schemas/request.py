@@ -1,4 +1,4 @@
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 
 
 class AnalyzeRequest(BaseModel):
@@ -6,3 +6,8 @@ class AnalyzeRequest(BaseModel):
     githubToken: SecretStr = SecretStr("")
     userId: str
     jobId: str
+    remainingMs: int | None = Field(default=None, gt=0)
+
+
+class RevisionRequest(BaseModel):
+    repoUrl: str

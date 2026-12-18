@@ -21,6 +21,7 @@ from app.prompts.architecture_prompts import (
     MAP_REDUCE_COMPOSE_PROMPT_TEMPLATE,
     wrap_untrusted_repo_file,
 )
+from app.services.usage import invoke_measured
 from app.utils.sanitizer import sanitize_llm_markdown
 
 logger = logging.getLogger(__name__)
@@ -239,7 +240,7 @@ class LLMService:
 
         for attempt in range(1, max_attempts + 1):
             try:
-                return await chain.ainvoke(inputs)
+                return await invoke_measured(chain, inputs, model)
             except Exception as exc:
                 terminal = self._classify_terminal_4xx(exc)
                 if terminal is not None:
@@ -377,7 +378,7 @@ class LLMService:
             tokens_used = metadata.get("total_tokens", 0)
         elif isinstance(response, str):
             text = response
-            tokens_used = len(response) // 4
+            tokens_used = 0
         else:
             try:
                 text = StrOutputParser().invoke(response)
@@ -505,8 +506,11 @@ class LLMService:
     ) -> ModuleSummarySchema:
         """Salida estructurada con Pydantic para módulos individuales (M-11.4)."""
         model = llm or self.get_llm()
-        structured_llm = model.with_structured_output(ModuleSummarySchema)
+        structured_llm = model.with_structured_output(ModuleSummarySchema, include_raw=True)
         prompt = (
             f"Extrae la estructura del módulo '{module_name}':\n```\n{code_content[:6000]}\n```"
         )
-        return await structured_llm.ainvoke(prompt)
+        result = await invoke_measured(structured_llm, prompt, model)
+        if result.get("parsing_error"):
+            raise result["parsing_error"]
+        return result["parsed"]

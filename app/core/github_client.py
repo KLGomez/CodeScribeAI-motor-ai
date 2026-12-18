@@ -14,6 +14,7 @@ from app.core.exceptions import (
     RepoNotFoundException,
 )
 from app.core.prioritizer import score_filepath
+from app.services.usage import current_usage
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +154,14 @@ def _resolve_repository_with_fallback(owner: str, repo_name: str, candidate_toke
     raise ValueError(f"Cannot access repository {owner}/{repo_name}: {err_detail}")
 
 
+def public_revision(repo_url: str) -> str | None:
+    owner, name = parse_github_url(repo_url)
+    repo = _resolve_repository_with_fallback(owner, name, [None])
+    if repo.private is not False:
+        return None
+    return repo.get_branch(repo.default_branch).commit.sha
+
+
 def fetch_repository_files(repo_url: str, github_token: str) -> RepositoryFilesResult:
     """
     Fetches file contents from a GitHub repository.
@@ -174,10 +183,19 @@ def fetch_repository_files(repo_url: str, github_token: str) -> RepositoryFilesR
     owner, repo_name = parse_github_url(repo_url)
     repo = _resolve_repository_with_fallback(owner, repo_name, candidate_tokens)
 
+    usage = current_usage.get()
+    revision = None
+    if usage is not None:
+        if repo.private is not False:
+            raise RepoNotFoundException()
+        revision = repo.get_branch(repo.default_branch).commit.sha
+        usage.commit = revision
+
     # Try Git Trees API first (drastically reduces requests from N to ~1 + blob downloads)
     try:
         return _fetch_via_git_tree(
             repo,
+            revision=revision,
             max_files=settings.max_files_per_repo,
             max_kb=settings.max_file_size_kb,
             max_chars=settings.max_chars_per_file,
@@ -187,7 +205,7 @@ def fetch_repository_files(repo_url: str, github_token: str) -> RepositoryFilesR
     except Exception as e:
         logger.warning(f"Git Trees API failed for {owner}/{repo_name} ({type(e).__name__}), falling back to standard traversal")
         files: Dict[str, str] = {}
-        _traverse(repo, "", files, settings.max_files_per_repo, settings.max_file_size_kb, settings.max_chars_per_file)
+        _traverse(repo, "", files, settings.max_files_per_repo, settings.max_file_size_kb, settings.max_chars_per_file, revision)
         if not files:
             raise RepoEmptyException()
         return RepositoryFilesResult(
@@ -199,8 +217,8 @@ def fetch_repository_files(repo_url: str, github_token: str) -> RepositoryFilesR
         )
 
 
-def _fetch_via_git_tree(repo, max_files: int, max_kb: int, max_chars: int) -> RepositoryFilesResult:
-    branch = repo.default_branch or "main"
+def _fetch_via_git_tree(repo, max_files: int, max_kb: int, max_chars: int, revision: str | None = None) -> RepositoryFilesResult:
+    branch = revision or repo.default_branch or "main"
     try:
         git_tree = repo.get_git_tree(branch, recursive=True)
     except GithubException as e:
@@ -248,7 +266,7 @@ def _fetch_via_git_tree(repo, max_files: int, max_kb: int, max_chars: int) -> Re
         except Exception as err:
             logger.debug(f"Failed to fetch blob for {item.path}: {err}")
             try:
-                content_file = repo.get_contents(item.path)
+                content_file = repo.get_contents(item.path, ref=revision) if revision else repo.get_contents(item.path)
                 decoded_text = content_file.decoded_content.decode("utf-8", errors="replace")
                 files[item.path] = decoded_text[:max_chars]
             except Exception:
@@ -267,12 +285,12 @@ def _fetch_via_git_tree(repo, max_files: int, max_kb: int, max_chars: int) -> Re
 
 
 def _traverse(
-    repo, path: str, files: Dict[str, str], max_files: int, max_kb: int, max_chars: int
+    repo, path: str, files: Dict[str, str], max_files: int, max_kb: int, max_chars: int, revision: str | None = None
 ) -> None:
     if len(files) >= max_files:
         return
     try:
-        contents = repo.get_contents(path)
+        contents = repo.get_contents(path, ref=revision) if revision else repo.get_contents(path)
     except GithubException:
         return
 
@@ -285,7 +303,7 @@ def _traverse(
         if item.type == "dir":
             dirname = item.path.split("/")[-1]
             if dirname not in SKIP_DIRS:
-                _traverse(repo, item.path, files, max_files, max_kb, max_chars)
+                _traverse(repo, item.path, files, max_files, max_kb, max_chars, revision)
         elif item.type == "file":
             if _is_valid_file_path(item.path, item.size, max_kb):
                 try:
