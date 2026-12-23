@@ -131,3 +131,45 @@ docker build -t codescribe-ai .
 POST /analyze acepta remainingMs como límite adicional, incluida la espera por concurrencia. Las respuestas incluyen commitSha y calls. Cada intento registra model, completed, inputTokens, outputTokens y totalTokens. Los valores desconocidos quedan en null. Si el análisis falla después de comenzar, detail.calls conserva las métricas disponibles. La medición no almacena instrucciones ni código. Los reintentos transitorios de Gemini se limitan a dos intentos por modelo candidato en LLMService.
 
 POST /revision recibe repoUrl y devuelve commitSha o null si no se puede confirmar una revisión pública. Ambos endpoints requieren la credencial interna. La descarga del análisis fija la revisión de la rama predeterminada al comenzar.
+
+## Diagnóstico de Gemini
+
+Desde la raíz del motor, con las dependencias instaladas y la clave en el entorno local, ejecutá:
+
+```sh
+python -m app.check_gemini
+```
+
+Consulta los metadatos de los modelos configurados y comprueba si anuncian
+`generateContent`. No genera texto ni verifica el saldo disponible. El archivo
+`.env` del motor puede elegir un modelo distinto al del Compose de la raíz.
+
+Para probar la generación elegí un identificador de la lista anterior. Por ejemplo,
+si está configurado el modelo de la plantilla:
+
+```sh
+python -m app.check_gemini --generate gemini-3.8-flash
+```
+
+Esta segunda prueba consume cuota de Gemini fuera del contador del backend.
+Envía una función de suma ficticia sin leer repositorios, usa solo el modelo
+seleccionado y admite hasta dos intentos ante errores transitorios. Comprueba
+el formato del documento y muestra los intentos y tokens informados.
+Un código de salida distinto de cero indica que la comprobación falló o quedó
+incompleta. Si los análisis están pausados, el diagnóstico se detiene.
+
+### Si Gemini devuelve 503
+
+1. Revisá en el arranque del motor cuántos modelos alternativos quedaron configurados.
+   Si omitís `GEMINI_FALLBACK_MODELS`, se aplican los valores predeterminados. Si la
+   dejás vacía o repetís únicamente el modelo principal, no queda ningún respaldo.
+   Los alias con prefijo `models/` cuentan como el mismo modelo.
+2. Comprobá el resultado de cada intento en el mismo trabajo. Ante dos respuestas
+   503 consecutivas, el motor pasa al siguiente modelo configurado si queda tiempo.
+   Un 403 corta la cadena. Verificá los permisos antes de volver a probar.
+3. Distinguí una pausa explícita (`SERVICE_PAUSED`) de un fallo del proveedor
+   (`AI_UNAVAILABLE`). Una lista de llamadas vacía confirma que el motor no inició
+   el consumo. Si falta la lista o faltan métricas de tokens, el consumo es incierto.
+4. Para reproducir estos casos sin consumir cuota, ejecutá
+   `python -m pytest -q tests/test_gemini_transport.py`. Las pruebas usan FastAPI
+   y el SDK instalado, con respuestas HTTP simuladas y un repositorio ficticio.
