@@ -54,6 +54,7 @@ async def analyze_repository(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
                 "code": "SERVICE_PAUSED",
+                "calls": [],
                 "message": "Servicio temporalmente pausado por mantenimiento.",
             },
         )

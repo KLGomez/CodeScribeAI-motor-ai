@@ -195,6 +195,7 @@ def test_service_paused_returns_503(client, valid_headers, monkeypatch):
     )
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "SERVICE_PAUSED"
+    assert response.json()["detail"]["calls"] == []
 
 
 def test_unexpected_error_does_not_leak_raw_exception_in_logs(client, valid_headers, caplog):
