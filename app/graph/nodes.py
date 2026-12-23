@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import SecretStr
 
 from app.config import get_settings
-from app.core.exceptions import RepoEmptyException
+from app.core.exceptions import AiUnavailableException, RepoEmptyException
 from app.core.github_client import fetch_repository_files
 from app.core.prioritizer import prioritize_files
 from app.graph.state import AnalysisState, GroupPayload
@@ -284,6 +284,8 @@ def validate_node(state: AnalysisState) -> Dict[str, Any]:
 
         # Si ya se alcanzó el tope de intentos (MAX_COMPOSE_ATTEMPTS=2), emitir advertencia sin fallar
         if attempts >= 2:
+            if not sanitized_doc.strip():
+                raise AiUnavailableException("Gemini no devolvió documentación tras dos intentos.")
             warning_header = (
                 "> ⚠️ **Nota de Advertencia:** La documentación generada a continuación fue procesada pero "
                 "no superó completamente la verificación de formato estricto de todas las secciones.\n\n"

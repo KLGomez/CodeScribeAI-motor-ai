@@ -56,3 +56,11 @@ def test_ready_returns_200_when_configured(monkeypatch):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_startup_warns_without_distinct_fallback(monkeypatch, caplog):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "models/gemini-3.8-flash")
+    get_settings.cache_clear()
+    with TestClient(app):
+        assert "Gemini sin modelos alternativos" in caplog.text

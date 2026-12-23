@@ -16,6 +16,7 @@ KNOWN_PLACEHOLDERS = {
 }
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_GEMINI_FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
 ALLOWED_GEMINI_THINKING_LEVELS = ("low", "medium", "high")
 
@@ -40,7 +41,7 @@ class Settings(BaseSettings):
     port: int = 8000
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = DEFAULT_GEMINI_MODEL
     gemini_fallback_models: Union[List[str], str] = list(DEFAULT_GEMINI_FALLBACK_MODELS)
     gemini_thinking_level: str = "low"
     gemini_max_output_tokens: int = 8192
@@ -77,6 +78,18 @@ class Settings(BaseSettings):
     @classmethod
     def parse_list_fields(cls, value: Union[List[str], str]) -> List[str]:
         return _parse_comma_separated_list(value)
+
+    @field_validator("gemini_model")
+    @classmethod
+    def normalize_gemini_model(cls, value: str) -> str:
+        return value.strip().removeprefix("models/").strip() or DEFAULT_GEMINI_MODEL
+
+    @property
+    def gemini_candidates(self) -> list[str]:
+        """Respeta el orden y evita consumir intentos con alias repetidos."""
+        names = [self.gemini_model, *self.gemini_fallback_models]
+        normalized = (name.strip().removeprefix("models/") for name in names)
+        return list(dict.fromkeys(name for name in normalized if name))
 
     @field_validator("gemini_thinking_level")
     @classmethod

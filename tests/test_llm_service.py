@@ -341,3 +341,19 @@ def test_build_llm_respects_custom_thinking_level(monkeypatch):
     assert llm_38.thinking_level == "medium"
 
     get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_503_without_fallback_reports_exhaustion(caplog):
+    from unittest.mock import patch
+
+    model = CountingErrorChatModel(exc_factory=lambda: _FakeHttpError("ServiceUnavailable", 503))
+    service = LLMService(custom_llm=model)
+    with patch("app.services.llm_service.asyncio.sleep") as sleep:
+        with pytest.raises(AiUnavailableException, match="temporalmente"):
+            await service.generate_full_architecture_docs(
+                "https://github.com/example/demo", "demo", "app.py", "", "", "print(1)"
+            )
+    sleep.assert_awaited_once_with(1.0)
+    assert model._calls == 2
+    assert "candidato 1 de 1" in caplog.text

@@ -7,7 +7,7 @@ import time
 from pydantic import SecretStr
 
 from app.config import get_settings
-from app.core.exceptions import AiTimeoutException, RepoEmptyException
+from app.core.exceptions import AiTimeoutException, AiUnavailableException, RepoEmptyException
 from app.core.github_client import fetch_repository_files
 from app.core.prioritizer import prioritize_files
 from app.graph.builder import build_analysis_graph
@@ -115,6 +115,8 @@ class AnalyzerService:
             source_code_bundle=source_code_bundle,
         )
         full_markdown = sanitize_llm_markdown(full_markdown)
+        if not full_markdown.strip():
+            raise AiUnavailableException("Gemini no devolvió documentación.")
 
         sections = []
         for line in full_markdown.splitlines():

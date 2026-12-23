@@ -54,6 +54,12 @@ async def lifespan(app: FastAPI):
     logger.info(f"🚀 CodeScribe AI Service starting on port {settings.port} (env: {settings.environment})")
     from app.services.llm_service import VERIFIED_GEMINI_MODELS
 
+    fallback_count = len(settings.gemini_candidates) - 1
+    if fallback_count:
+        logger.info("Gemini: %d modelos alternativos configurados", fallback_count)
+    else:
+        logger.warning("Gemini sin modelos alternativos. Revisar GEMINI_FALLBACK_MODELS.")
+
     if settings.gemini_model not in VERIFIED_GEMINI_MODELS:
         logger.warning(
             f"⚠️ El modelo configurado '{settings.gemini_model}' no figura en la lista de modelos verificados "

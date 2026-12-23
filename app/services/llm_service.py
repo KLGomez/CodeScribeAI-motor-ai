@@ -25,6 +25,7 @@ from app.services.usage import invoke_measured
 from app.utils.sanitizer import sanitize_llm_markdown
 
 logger = logging.getLogger(__name__)
+TRANSIENT_RETRY_DELAY_SECONDS = 1.0
 
 VERIFIED_GEMINI_MODELS = [
     "gemini-3.8-flash",
@@ -124,11 +125,12 @@ class LLMService:
         kwargs: dict[str, Any] = {
             "model": model_name,
             "google_api_key": api_key,
-            "temperature": 0.1,
             "timeout": float(self.settings.gemini_timeout_seconds),
             "max_retries": 0,
             "max_output_tokens": self.settings.gemini_max_output_tokens,
         }
+        if model_name not in {"gemini-3.6-flash", "gemini-3.5-flash-lite"}:
+            kwargs["temperature"] = 0.1
         if self._supports_thinking_level(model_name):
             kwargs["thinking_level"] = self.settings.gemini_thinking_level
 
@@ -140,10 +142,7 @@ class LLMService:
             self._model_candidates = [self.custom_llm]
             return self.custom_llm
 
-        primary_model = self.settings.gemini_model or "gemini-3.8-flash"
-        fallback_models = [
-            model for model in self.settings.gemini_fallback_models if model and model != primary_model
-        ]
+        primary_model, *fallback_models = self.settings.gemini_candidates
 
         try:
             primary_llm = self._build_llm(primary_model)
@@ -252,7 +251,7 @@ class LLMService:
                         f"Error transitorio en llamada LLM ({type(exc).__name__}), "
                         f"reintento {attempt}/{max_attempts - 1}"
                     )
-                    await asyncio.sleep(0.1 * attempt)
+                    await asyncio.sleep(TRANSIENT_RETRY_DELAY_SECONDS * attempt)
                     continue
                 raise
 
@@ -292,8 +291,7 @@ class LLMService:
                     parts.append(str(item["text"]))
                 elif hasattr(item, "text"):
                     parts.append(str(getattr(item, "text")))
-            if parts:
-                return "".join(parts)
+            return "".join(parts)
         return str(content)
 
     @staticmethod
@@ -367,7 +365,14 @@ class LLMService:
                 raise AiTimeoutException(
                     f"El tiempo de espera para generar la documentación ha expirado ({self.settings.gemini_timeout_seconds}s)."
                 ) from last_exc
-            logger.error(f"Error invocando cadena LCEL: {type(last_exc).__name__}")
+            logger.error(
+                "Error de generación (%s) en candidato %d de %d",
+                type(last_exc).__name__, idx + 1, len(candidates),
+            )
+            if self._is_transient_error(last_exc):
+                raise AiUnavailableException(
+                    "El proveedor de IA no está disponible temporalmente. Intenta de nuevo en unos minutos."
+                ) from last_exc
             raise AiUnavailableException(
                 "Fallo en la generación de documentación con Gemini."
             ) from last_exc
