@@ -2,13 +2,19 @@ name: CI - AI Service
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, 'release/**', 'staging/**']
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, 'release/**', 'staging/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test-and-lint:
     runs-on: ubuntu-latest
+    env:
+      ENVIRONMENT: development
 
     steps:
       - name: Checkout repository
@@ -29,7 +35,19 @@ jobs:
         run: ruff check .
 
       - name: Run unit and integration tests
-        run: pytest -q
+        run: pytest -v
 
+      - name: Security dependency audit
+        run: |
+          pip install --quiet pip-audit
+          python -m pip index versions orjson
+          pip-audit -r requirements.txt --desc
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Build Docker image
         run: docker build -t codescribe-ai .

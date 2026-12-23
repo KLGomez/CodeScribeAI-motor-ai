@@ -26,6 +26,7 @@ class AnalysisState(TypedDict, total=False):
 
     # Datos brutos del repositorio
     raw_files: Dict[str, str]
+    file_tree_paths: List[str]
     files_total: int
     files_analyzed: int
     truncated: bool

@@ -8,10 +8,11 @@ from typing import Any, Dict, List, Optional
 from pydantic import SecretStr
 
 from app.config import get_settings
-from app.core.exceptions import RepoEmptyException
+from app.core.exceptions import AiUnavailableException, RepoEmptyException
 from app.core.github_client import fetch_repository_files
 from app.core.prioritizer import prioritize_files
 from app.graph.state import AnalysisState, GroupPayload
+from app.prompts.architecture_prompts import wrap_untrusted_repo_file
 from app.services.llm_service import LLMService
 from app.utils.sanitizer import sanitize_llm_markdown
 
@@ -56,6 +57,7 @@ async def fetch_repo_node(state: AnalysisState) -> Dict[str, Any]:
 
     return {
         "raw_files": files,
+        "file_tree_paths": getattr(repo_result, "file_tree", []) or [],
         "files_total": repo_result.files_total,
         "files_analyzed": repo_result.files_analyzed,
         "truncated": repo_result.truncated,
@@ -93,9 +95,8 @@ def select_files_node(state: AnalysisState) -> Dict[str, Any]:
                 len(source_code_parts) < settings.max_source_files
                 and total_bundle_chars < settings.max_bundle_chars
             ):
-                ext = filepath.split(".")[-1]
                 file_slice = content[: settings.max_chars_per_file]
-                part_str = f"### Archivo: `{filepath}`\n```{ext}\n{file_slice}\n```"
+                part_str = wrap_untrusted_repo_file(filepath, file_slice)
                 source_code_parts.append(part_str)
                 total_bundle_chars += len(part_str)
 
@@ -105,9 +106,11 @@ def select_files_node(state: AnalysisState) -> Dict[str, Any]:
         or total_bundle_chars >= settings.max_bundle_chars
     )
 
+    tree_paths = state.get("file_tree_paths") or file_tree_lines
+
     return {
         "repo_name": repo_name,
-        "file_tree": "\n".join(file_tree_lines),
+        "file_tree": "\n".join(tree_paths),
         "manifest_content": manifest_content,
         "readme_content": readme_content,
         "source_code_bundle": "\n\n".join(source_code_parts),
@@ -132,9 +135,8 @@ def plan_groups_node(state: AnalysisState) -> Dict[str, Any]:
         if len(parts) > 2 and group_key in {"src", "app", "lib", "pkg"}:
             group_key = f"{group_key}/{parts[1]}"
 
-        ext = filepath.split(".")[-1]
         file_slice = content[: settings.max_chars_per_file]
-        part_str = f"### Archivo: `{filepath}`\n```{ext}\n{file_slice}\n```"
+        part_str = wrap_untrusted_repo_file(filepath, file_slice)
 
         groups_map.setdefault(group_key, []).append(part_str)
 
@@ -282,6 +284,8 @@ def validate_node(state: AnalysisState) -> Dict[str, Any]:
 
         # Si ya se alcanzó el tope de intentos (MAX_COMPOSE_ATTEMPTS=2), emitir advertencia sin fallar
         if attempts >= 2:
+            if not sanitized_doc.strip():
+                raise AiUnavailableException("Gemini no devolvió documentación tras dos intentos.")
             warning_header = (
                 "> ⚠️ **Nota de Advertencia:** La documentación generada a continuación fue procesada pero "
                 "no superó completamente la verificación de formato estricto de todas las secciones.\n\n"
