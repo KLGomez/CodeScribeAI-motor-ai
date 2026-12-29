@@ -9,5 +9,5 @@ langchain>=1.4.0
 langchain-core>=1.6.12
 langchain-google-genai>=4.4.0
 langchain-text-splitters>=1.2.0
-langgraph>=1.2.0
+langgraph>=1.2.13
 langsmith>=0.14.11
